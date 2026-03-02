@@ -1,0 +1,116 @@
+{% extends "dashboard.html" %}
+{% block content %}
+
+<div class="panel">
+
+  <div class="panel-header">
+    <div class="panel-title">
+      🎯 Rate Your Skills for {{ hackathon }}
+    </div>
+  </div>
+
+  <div class="panel-body">
+
+    <form method="POST" action="{{ url_for('create_team') }}" id="ratingForm">
+
+      <!-- Pass hackathon name to backend -->
+      <input type="hidden" name="hackathon" value="{{ hackathon }}">
+
+      <div class="rating-grid">
+
+        <!-- Frontend -->
+        <div class="rating-card">
+          <h3>Frontend Skill</h3>
+          <p>UI/UX · HTML · CSS · React</p>
+          <div class="rating-buttons" data-skill="frontend">
+            {% for i in range(1,11) %}
+              <button type="button" class="rate-btn" data-value="{{ i }}">{{ i }}</button>
+            {% endfor %}
+          </div>
+          <input type="hidden" name="frontend" id="frontend">
+        </div>
+
+        <!-- Backend -->
+        <div class="rating-card">
+          <h3>Backend Skill</h3>
+          <p>APIs · Databases · Python · Node</p>
+          <div class="rating-buttons" data-skill="backend">
+            {% for i in range(1,11) %}
+              <button type="button" class="rate-btn" data-value="{{ i }}">{{ i }}</button>
+            {% endfor %}
+          </div>
+          <input type="hidden" name="backend" id="backend">
+        </div>
+
+        <!-- Communication -->
+        <div class="rating-card">
+          <h3>Communication Skill</h3>
+          <p>Presentation · Clarity · Teamwork</p>
+          <div class="rating-buttons" data-skill="communication">
+            {% for i in range(1,11) %}
+              <button type="button" class="rate-btn" data-value="{{ i }}">{{ i }}</button>
+            {% endfor %}
+          </div>
+          <input type="hidden" name="communication" id="communication">
+        </div>
+
+        <!-- Leadership -->
+        <div class="rating-card">
+          <h3>Leadership Skill</h3>
+          <p>Decision Making · Motivation</p>
+          <div class="rating-buttons" data-skill="leadership">
+            {% for i in range(1,11) %}
+              <button type="button" class="rate-btn" data-value="{{ i }}">{{ i }}</button>
+            {% endfor %}
+          </div>
+          <input type="hidden" name="leadership" id="leadership">
+        </div>
+
+      </div>
+
+      <div class="create-section">
+        <button type="submit" id="createBtn" class="create-btn" disabled>
+          🚀 Create Team
+        </button>
+      </div>
+
+    </form>
+
+  </div>
+</div>
+
+<script>
+const buttons = document.querySelectorAll(".rate-btn");
+const createBtn = document.getElementById("createBtn");
+
+buttons.forEach(btn => {
+    btn.addEventListener("click", function() {
+
+        const skillDiv = this.closest(".rating-buttons");
+        const skillName = skillDiv.getAttribute("data-skill");
+
+        skillDiv.querySelectorAll(".rate-btn")
+                .forEach(b => b.classList.remove("active"));
+
+        this.classList.add("active");
+
+        document.getElementById(skillName).value = this.dataset.value;
+
+        checkAllRatings();
+    });
+});
+
+function checkAllRatings() {
+    const frontend = document.getElementById("frontend").value;
+    const backend = document.getElementById("backend").value;
+    const communication = document.getElementById("communication").value;
+    const leadership = document.getElementById("leadership").value;
+
+    if (frontend && backend && communication && leadership) {
+        createBtn.disabled = false;
+        createBtn.classList.add("enabled");
+    }
+}
+</script>
+
+{% endblock %}

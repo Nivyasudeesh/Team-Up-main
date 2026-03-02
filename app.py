@@ -1,0 +1,780 @@
+
+import math
+import os
+from flask import Flask, render_template, request, redirect, session, flash, jsonify
+import oracledb
+from werkzeug.security import generate_password_hash, check_password_hash
+import random, smtplib, datetime
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from dotenv import load_dotenv
+import pandas as pd
+import math
+# Import backend modules using absolute path
+import sys
+from pathlib import Path
+backend_path = str(Path(__file__).parent / 'backend')
+if backend_path not in sys.path:
+    sys.path.insert(0, backend_path)
+
+from clustering import perform_hackathon_clustering  # type: ignore
+from role_assignment import assign_roles  # type: ignore
+from team_formation import form_balanced_role_teams, get_teams_by_hackathon  # type: ignore
+from flask import send_file
+load_dotenv()  # load variables from .env
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "teamup123")
+
+# ----------------- Oracle SQL Connection -----------------
+connection = oracledb.connect(
+    user=os.environ.get("ORACLE_USER", "system"),
+    password=os.environ.get("ORACLE_PASSWORD", "dbms123"),
+    dsn=os.environ.get("ORACLE_DSN", "localhost/XE")
+)
+cursor = connection.cursor()
+
+# ----------------- Helper: Send OTP Email -----------------
+def send_otp_email(receiver_email, otp):
+    """Send a one‑time password via email. Environment variables must define
+    EMAIL_USER and EMAIL_PASS (an app password for Gmail)."""
+    sender_email = os.environ.get("EMAIL_USER")
+    sender_password = os.environ.get("EMAIL_PASS")
+
+    if not sender_email or not sender_password:
+        app.logger.error("Email credentials not set in environment")
+        return False
+
+    message = MIMEMultipart()
+    message['From'] = sender_email
+    message['To'] = receiver_email
+    message['Subject'] = "Hackathon OTP Verification"
+
+    body = f"Your OTP is: {otp}"
+    message.attach(MIMEText(body, 'plain'))
+
+    try:
+        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server.starttls()
+        server.login(sender_email, sender_password)
+        server.send_message(message)
+        server.quit()
+        return True
+    except Exception as e:
+        app.logger.exception("failed to send OTP email")
+        return False
+
+# ----------------- Routes -----------------
+
+# Signup
+@app.route('/signup', methods=['GET', 'POST'])
+def signup():
+    if request.method == 'POST':
+        name = request.form['name']
+        email = request.form['email']
+        institution = request.form['institution']
+        password = generate_password_hash(request.form['password'])
+
+        try:
+            # Insert student without STUDENT_ID (let database auto-generate with GENERATED ALWAYS)
+            cursor.execute("""
+                INSERT INTO HACKATHON_STUDENTS (STUDENT_NAME, EMAIL_ID, COLLEGE_NAME, PASS_WORD)
+                VALUES (:name, :email, :institution, :password)
+            """, name=name, email=email, institution=institution, password=password)
+            connection.commit()
+
+            # Retrieve the auto-generated STUDENT_ID
+            cursor.execute("SELECT MAX(STUDENT_ID) FROM HACKATHON_STUDENTS WHERE EMAIL_ID = :email", email=email)
+            student_id = cursor.fetchone()[0]
+        except Exception as e:
+            app.logger.exception("error during signup")
+            msg = str(e)
+            # if the error indicates missing tables, prompt init-db
+            if 'ORA-00942' in msg:
+                flash("Database error: tables missing. Initialization will be attempted.")
+                return redirect('/init-db')
+            # unique constraint on email
+            if 'ORA-00001' in msg or 'unique' in msg.lower():
+                flash("An account with that email already exists.")
+                return redirect('/signup')
+            # otherwise just show message
+            flash(f"Database error: {msg}")
+            return redirect('/signup')
+
+        # remember name in session immediately so dashboards don't crash
+        session['student_name'] = name
+
+        # store the student_id in session
+        session['student_id'] = student_id
+
+        # Generate OTP
+        otp = str(random.randint(100000, 999999))
+        expiry = datetime.datetime.now() + datetime.timedelta(minutes=10)
+        cursor.execute("""
+            INSERT INTO OTP_VERIFICATION (STUDENT_ID, OTP, EXPIRY_TIME)
+            VALUES (:student_id, :otp, :expiry_time)
+        """, student_id=student_id, otp=otp, expiry_time=expiry)
+        connection.commit()
+
+        # Send OTP email
+        if send_otp_email(email, otp):
+            flash("OTP sent to your email")
+        else:
+            flash("Unable to send OTP. Check server logs and email configuration.")
+        session['student_id'] = student_id
+        return redirect('/verify-otp')
+    return render_template('signup.html')
+
+# OTP Verification
+@app.route('/verify-otp', methods=['GET', 'POST'])
+def verify_otp():
+    if request.method == 'POST':
+        otp_input = request.form['otp']
+        student_id = session.get('student_id')
+
+        cursor.execute("""
+            SELECT OTP, EXPIRY_TIME FROM OTP_VERIFICATION 
+            WHERE STUDENT_ID=:student_id 
+            ORDER BY OTP_ID DESC FETCH FIRST 1 ROWS ONLY
+        """, student_id=student_id)
+        otp_record = cursor.fetchone()
+        if otp_record:
+            otp_db, expiry_time = otp_record
+            expiry_time = expiry_time  # Oracle DATE to Python datetime
+            if otp_db == otp_input and expiry_time > datetime.datetime.now():
+                # HACKATHON_STUDENTS doesn't have IS_VERIFIED, so we'll just mark OTP as used by storing in session
+                flash("Email verified! Please login.")
+                return redirect('/login')
+        flash("Invalid or expired OTP")
+    return render_template('verify_otp.html')
+
+@app.route('/resend-otp')
+def resend_otp():
+    student_id = session.get('student_id')
+    if not student_id:
+        return redirect('/signup')
+    
+    cursor.execute("SELECT EMAIL_ID FROM HACKATHON_STUDENTS WHERE STUDENT_ID=:id", id=student_id)
+    row = cursor.fetchone()
+    if row:
+        email = row[0]
+        otp = str(random.randint(100000, 999999))
+        expiry = datetime.datetime.now() + datetime.timedelta(minutes=10)
+        cursor.execute("""
+            INSERT INTO OTP_VERIFICATION (STUDENT_ID, OTP, EXPIRY_TIME)
+            VALUES (:student_id, :otp, :expiry_time)
+        """, student_id=student_id, otp=otp, expiry_time=expiry)
+        connection.commit()
+        if send_otp_email(email, otp):
+            flash("New OTP sent")
+        else:
+            flash("Unable to resend OTP")
+    return redirect('/verify-otp')
+
+# Login
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        email = request.form['email']
+        password = request.form['password']
+
+        cursor.execute("SELECT STUDENT_ID, STUDENT_NAME, PASS_WORD FROM HACKATHON_STUDENTS WHERE EMAIL_ID=:email", email=email)
+        student = cursor.fetchone()
+        if student and check_password_hash(student[2], password):
+            session['student_id'] = student[0]
+            session['student_name'] = student[1]
+            return redirect('/dashboard')
+        flash("Invalid login or email not verified")
+    return render_template('login.html')
+
+# Forgot password (request OTP)
+@app.route('/forgot-password', methods=['GET', 'POST'])
+def forgot_password():
+    if request.method == 'POST':
+        email = request.form['email']
+        cursor.execute("SELECT STUDENT_ID FROM HACKATHON_STUDENTS WHERE EMAIL_ID=:email", email=email)
+        row = cursor.fetchone()
+        if not row:
+            flash("No verified account found with that email")
+            return redirect('/forgot-password')
+        student_id = row[0]
+        otp = str(random.randint(100000, 999999))
+        expiry = datetime.datetime.now() + datetime.timedelta(minutes=10)
+        cursor.execute("""
+            INSERT INTO OTP_VERIFICATION (STUDENT_ID, OTP, EXPIRY_TIME)
+            VALUES (:student_id, :otp, :expiry_time)
+        """, student_id=student_id, otp=otp, expiry_time=expiry)
+        connection.commit()
+        if send_otp_email(email, otp):
+            flash("OTP for password reset sent to your email")
+        else:
+            flash("Failed to send OTP email")
+        session['student_id'] = student_id
+        return redirect('/reset-password')
+    return render_template('forgot_password.html')
+
+# Reset password flow
+@app.route('/reset-password', methods=['GET', 'POST'])
+def reset_password():
+    if request.method == 'POST':
+        otp_input = request.form['otp']
+        new_password = request.form['new_password']
+        student_id = session.get('student_id')
+        cursor.execute("""
+            SELECT OTP, EXPIRY_TIME FROM OTP_VERIFICATION 
+            WHERE STUDENT_ID=:student_id 
+            ORDER BY OTP_ID DESC FETCH FIRST 1 ROWS ONLY
+        """, student_id=student_id)
+        otp_record = cursor.fetchone()
+        if otp_record:
+            otp_db, expiry_time = otp_record
+            if otp_db == otp_input and expiry_time > datetime.datetime.now():
+                hashed = generate_password_hash(new_password)
+                cursor.execute("UPDATE HACKATHON_STUDENTS SET PASS_WORD=:pwd WHERE STUDENT_ID=:student_id", pwd=hashed, student_id=student_id)
+                connection.commit()
+                flash("Password updated. Please login.")
+                return redirect('/login')
+        flash("Invalid or expired OTP")
+    return render_template('reset_password.html')
+
+# Dashboard
+@app.route('/dashboard')
+def dashboard():
+    if 'student_id' not in session:
+        return redirect('/login')
+    # fall back to empty string if name not set (e.g. user bypassed login)
+    name = session.get('student_name', "")
+    return render_template('dashboard.html', name=name)
+
+# Logout
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect('/login')
+
+# helper: create tables if missing
+@app.route('/init-db')
+def init_db():
+    """Create necessary tables. Run once manually if they don't exist."""
+    statements = [
+        """
+        CREATE TABLE HACKATHON_STUDENTS (
+            STUDENT_ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            STUDENT_NAME VARCHAR2(100),
+            EMAIL_ID VARCHAR2(100),
+            PASS_WORD VARCHAR2(255),
+            COLLEGE_NAME VARCHAR2(150),
+            HACKATHON_PREFERENCE VARCHAR2(100),
+            FRONTEND_SKILL NUMBER,
+            BACKEND_SKILL NUMBER,
+            COMMUNICATION_SKILL NUMBER,
+            LEADERSHIP_SKILL NUMBER,
+            CLUSTER_ID NUMBER,
+            TEAM_ID NUMBER,
+            ROLE VARCHAR2(50)
+        )
+        """,
+        """
+        CREATE TABLE OTP_VERIFICATION (
+            OTP_ID NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            STUDENT_ID NUMBER REFERENCES HACKATHON_STUDENTS(STUDENT_ID),
+            OTP VARCHAR2(6),
+            EXPIRY_TIME DATE
+        )
+        """
+    ]
+    results = []
+    for stmt in statements:
+        try:
+            cursor.execute(stmt)
+            results.append('created')
+        except Exception as exc:
+            # ignore already exists errors
+            results.append(str(exc))
+    connection.commit()
+    flash('Database initialization attempted: ' + '; '.join(results))
+    return redirect('/')
+
+# ==================== TEAM MANAGEMENT ROUTES ====================
+
+@app.route('/assign-roles')
+def assign_roles_route():
+    """Assign roles to all students based on their skills"""
+    if 'student_id' not in session:
+        return redirect('/login')
+    
+    try:
+        assign_roles(cursor, connection)
+        flash("Roles assigned successfully to all students")
+    except Exception as e:
+        app.logger.exception("Error assigning roles")
+        flash(f"Error assigning roles: {str(e)}")
+    
+    return redirect('/view-teams')
+
+@app.route('/clustering')
+def clustering_route():
+    """Perform K-Means clustering of students by skills"""
+    if 'student_id' not in session:
+        return redirect('/login')
+    
+    try:
+        perform_hackathon_clustering(cursor, connection)
+        flash("Clustering completed successfully")
+    except Exception as e:
+        app.logger.exception("Error during clustering")
+        flash(f"Error during clustering: {str(e)}")
+    
+    return redirect('/view-teams')
+
+@app.route('/form-teams')
+def form_teams_route():
+    """Form balanced teams from students"""
+    if 'student_id' not in session:
+        return redirect('/login')
+    
+    try:
+        form_balanced_role_teams(cursor, connection)
+        flash("Teams formed successfully")
+    except Exception as e:
+        app.logger.exception("Error forming teams")
+        flash(f"Error forming teams: {str(e)}")
+    
+    return redirect('/view-teams')
+
+@app.route('/view-teams')
+def view_teams_route():
+    """Display all teams organized by hackathon"""
+    if 'student_id' not in session:
+        return redirect('/login')
+    
+    try:
+        teams_data = get_teams_by_hackathon(connection)
+        return render_template('teams.html', teams_data=teams_data)
+    except Exception as e:
+        app.logger.exception("Error retrieving teams")
+        flash(f"Error retrieving teams: {str(e)}")
+        return redirect('/dashboard')
+
+@app.route('/team-setup')
+def team_setup():
+    """Admin page to setup teams (assign roles → cluster → form teams)"""
+    if 'student_id' not in session:
+        return redirect('/login')
+    
+    return render_template('team_setup.html')
+
+@app.route('/api/teams-json')
+def teams_json():
+    """API endpoint to get teams as JSON"""
+    if 'student_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    
+    try:
+        teams_data = get_teams_by_hackathon(connection)
+        return jsonify(teams_data)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+# ----------------- Admin Dashboard & Hackathon Management -----------------
+@app.route('/admin_dashboard')
+def admin_dashboard():
+    cursor.execute("""
+    SELECT h.HACKATHON_ID,
+           h.HACKATHON_NAME,
+           TO_CHAR(h.HACKATHON_DATE,'YYYY-MM-DD'),
+           h.VENUE,
+           h.DESCRIPTION,
+           h.STATUS,
+           NVL(COUNT(s.STUDENT_ID),0) AS TOTAL_REGISTERED
+    FROM HACKATHONS h
+    LEFT JOIN HACKATHON_STUDENTS s
+        ON h.HACKATHON_NAME = s.HACKATHON_PREFERENCE
+    GROUP BY h.HACKATHON_ID,
+             h.HACKATHON_NAME,
+             h.HACKATHON_DATE,
+             h.VENUE,
+             h.DESCRIPTION,
+             h.STATUS
+    ORDER BY h.HACKATHON_DATE
+""")
+    hackathons = cursor.fetchall()
+    hackathon_list = [
+    {
+        'id': h[0],
+        'name': h[1],
+        'date': h[2],
+        'venue': h[3],
+        'description': h[4],
+        'status': h[5],
+        'count': h[6]   # NEW
+    }
+    for h in hackathons
+]
+    return render_template("admin_dashboard.html", hackathons=hackathon_list)
+
+@app.route('/add_hackathon', methods=['POST'])
+def add_hackathon():
+    try:
+        name = request.form['name']
+        date = request.form['date']
+        venue = request.form['venue']
+        description = request.form['description']
+        status = request.form['status']
+
+        cursor.execute("""
+            INSERT INTO HACKATHONS
+            (HACKATHON_NAME, HACKATHON_DATE, VENUE, DESCRIPTION, STATUS)
+            VALUES (:1, TO_DATE(:2,'YYYY-MM-DD'), :3, :4, :5)
+        """, (name, date, venue, description, status))
+        connection.commit()
+        flash("Hackathon added successfully")
+    except Exception as e:
+        app.logger.exception("Failed to add hackathon")
+        flash(f"Error adding hackathon: {str(e)}")
+    
+    # Redirect to the dashboard to reload the latest hackathons
+    return redirect('/admin_dashboard')
+
+
+@app.route('/update_hackathon', methods=['POST'])
+def update_hackathon():
+    hackathon_id = request.form['id']
+    name = request.form['name']
+    date = request.form['date']
+    venue = request.form['venue']
+    description = request.form['description']
+    status = request.form['status']
+    
+    cursor.execute("""
+        UPDATE HACKATHONS
+        SET HACKATHON_NAME = :1,
+            HACKATHON_DATE = TO_DATE(:2,'YYYY-MM-DD'),
+            VENUE = :3,
+            DESCRIPTION = :4,
+            STATUS = :5
+        WHERE HACKATHON_ID = :6
+    """, (name, date, venue, description, status, hackathon_id))
+    connection.commit()
+    
+    flash("Hackathon updated successfully")
+    return redirect('/admin_dashboard')
+
+
+@app.route('/delete_hackathon/<int:id>')
+def delete_hackathon(id):
+    cursor.execute("DELETE FROM HACKATHONS WHERE HACKATHON_ID = :1", (id,))
+    connection.commit()
+    
+    flash("Hackathon deleted successfully")
+    return redirect('/admin_dashboard')
+
+# ==================== STUDENT HACKATHONS PAGE ====================
+
+@app.route('/hackathons')
+def hackathons_page():
+    """Student view of all hackathons"""
+    if 'student_id' not in session:
+        return redirect('/login')
+
+    cursor.execute("""
+        SELECT h.HACKATHON_ID,
+               h.HACKATHON_NAME,
+               TO_CHAR(h.HACKATHON_DATE,'YYYY-MM-DD'),
+               h.VENUE,
+               h.DESCRIPTION,
+               h.STATUS,
+               NVL(COUNT(s.STUDENT_ID),0) AS TOTAL_REGISTERED
+        FROM HACKATHONS h
+        LEFT JOIN HACKATHON_STUDENTS s
+            ON h.HACKATHON_NAME = s.HACKATHON_PREFERENCE
+        GROUP BY h.HACKATHON_ID,
+                 h.HACKATHON_NAME,
+                 h.HACKATHON_DATE,
+                 h.VENUE,
+                 h.DESCRIPTION,
+                 h.STATUS
+        ORDER BY h.HACKATHON_DATE
+    """)
+
+    hackathons = cursor.fetchall()
+
+    hackathon_list = [
+        {
+            "id": h[0],
+            "name": h[1],
+            "date": h[2],
+            "venue": h[3],
+            "description": h[4],
+            "status": h[5],
+            "count": h[6]
+        }
+        for h in hackathons
+    ]
+
+    return render_template("hackathons.html", hackathons=hackathon_list)
+
+
+@app.route('/join-hackathon/<int:hackathon_id>')
+def join_hackathon(hackathon_id):
+    """Allow student to join a hackathon"""
+    if 'student_id' not in session:
+        return redirect('/login')
+
+    # Get hackathon name
+    cursor.execute("""
+        SELECT HACKATHON_NAME
+        FROM HACKATHONS
+        WHERE HACKATHON_ID = :id
+    """, id=hackathon_id)
+
+    row = cursor.fetchone()
+
+    if not row:
+        flash("Hackathon not found")
+        return redirect('/hackathons')
+
+    hackathon_name = row[0]
+
+    # Update student preference
+    cursor.execute("""
+        UPDATE HACKATHON_STUDENTS
+        SET HACKATHON_PREFERENCE = :name
+        WHERE STUDENT_ID = :student_id
+    """, name=hackathon_name, student_id=session['student_id'])
+
+    connection.commit()
+
+    flash(f"You have successfully joined {hackathon_name}!")
+    return redirect('/hackathons')
+# ---------------- ADMIN VIEW TEAMS ----------------
+@app.route('/admin/view-teams/<hackathon_name>')
+def view_teams(hackathon_name):
+
+    search = request.args.get("search", "").lower()
+
+    cursor = connection.cursor()
+
+    query = """
+        SELECT
+            STUDENT_NAME,
+            EMAIL_ID,
+            ROLE,
+            COLLEGE_NAME,
+            TEAM_ID
+        FROM HACKATHON_STUDENTS
+        WHERE HACKATHON_PREFERENCE = :hackathon_name
+        ORDER BY TEAM_ID, STUDENT_NAME
+    """
+
+    cursor.execute(query, {"hackathon_name": hackathon_name})
+    rows = cursor.fetchall()
+
+    # ---------------- GROUP BY TEAM ----------------
+    teams = {}
+
+    for row in rows:
+        team_id = row[4]
+
+        member = {
+            "name": row[0],
+            "email": row[1],
+            "role": row[2],
+            "college": row[3],
+            "highlight": False
+        }
+
+        if team_id not in teams:
+            teams[team_id] = []
+
+        teams[team_id].append(member)
+
+    # ---------------- SEARCH LOGIC ----------------
+    if search:
+
+        matched_team_id = None
+        matched_member_index = None
+
+        for tid, members in teams.items():
+            for i, m in enumerate(members):
+                if search in m["name"].lower() or search in m["email"].lower():
+                    matched_team_id = tid
+                    matched_member_index = i
+                    m["highlight"] = True
+                    break
+            if matched_team_id:
+                break
+
+        # Move searched student to TOP inside team
+        if matched_team_id is not None:
+            members = teams[matched_team_id]
+            member = members.pop(matched_member_index)
+            members.insert(0, member)
+
+            # Move that TEAM to FIRST
+            ordered = {matched_team_id: members}
+            for tid, mem in teams.items():
+                if tid != matched_team_id:
+                    ordered[tid] = mem
+
+            teams = ordered
+
+    cursor.close()
+
+    return render_template(
+        "teams.html",
+        teams=teams,
+        hackathon=hackathon_name
+    )
+@app.route('/admin/students')
+def admin_students():
+
+    search = request.args.get("search", "")
+    institution = request.args.get("institution", "")
+    hackathon = request.args.get("hackathon", "")
+    page = int(request.args.get("page", 1))
+
+    per_page = 9
+    offset = (page - 1) * per_page
+
+    # ---------------- BASE QUERY ----------------
+    base_query = """
+        FROM HACKATHON_STUDENTS
+        WHERE 1=1
+    """
+
+    params = {}
+
+    # 🔎 Search filter
+    if search:
+        base_query += """
+        AND (LOWER(STUDENT_NAME) LIKE :search
+             OR LOWER(EMAIL_ID) LIKE :search)
+        """
+        params["search"] = f"%{search.lower()}%"
+
+    # 🎓 Institution filter
+    if institution:
+        base_query += " AND COLLEGE_NAME = :institution"
+        params["institution"] = institution
+
+    # 🏆 Hackathon filter
+    if hackathon:
+        base_query += " AND HACKATHON_PREFERENCE = :hackathon"
+        params["hackathon"] = hackathon
+
+    # ---------------- GET TOTAL COUNT (IMPORTANT FIX) ----------------
+    count_query = "SELECT COUNT(*) " + base_query
+    cursor.execute(count_query, params)
+    total = cursor.fetchone()[0]
+
+    total_pages = max(1, math.ceil(total / per_page))
+
+    # ---------------- FETCH PAGINATED DATA ----------------
+    data_query = f"""
+        SELECT
+            STUDENT_ID,
+            STUDENT_NAME,
+            EMAIL_ID,
+            COLLEGE_NAME,
+            HACKATHON_PREFERENCE,
+            FRONTEND_SKILL,
+            BACKEND_SKILL,
+            COMMUNICATION_SKILL,
+            LEADERSHIP_SKILL
+        {base_query}
+        ORDER BY STUDENT_NAME
+        OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
+    """
+
+    params["offset"] = offset
+    params["limit"] = per_page
+
+    cursor.execute(data_query, params)
+    students = cursor.fetchall()
+
+    # ---------------- DROPDOWNS ----------------
+    cursor.execute("SELECT DISTINCT COLLEGE_NAME FROM HACKATHON_STUDENTS")
+    institutions = [r[0] for r in cursor.fetchall()]
+
+    cursor.execute("SELECT DISTINCT HACKATHON_PREFERENCE FROM HACKATHON_STUDENTS")
+    hackathons = [r[0] for r in cursor.fetchall()]
+
+    return render_template(
+        "admin_students.html",
+        students=students,
+        institutions=institutions,
+        hackathons=hackathons,
+        page=page,
+        total_pages=total_pages,
+        search=search,
+        institution=institution,
+        hackathon=hackathon
+    )
+@app.route("/export-csv")
+def export_csv():
+
+    cursor.execute("""
+        SELECT STUDENT_NAME, EMAIL_ID, COLLEGE_NAME,
+               HACKATHON_PREFERENCE
+        FROM HACKATHON_STUDENTS
+    """)
+
+    rows = cursor.fetchall()
+
+    import pandas as pd
+    df = pd.DataFrame(rows,
+        columns=["Name","Email","Institution","Hackathon"])
+
+    path = "students.csv"
+    df.to_csv(path, index=False)
+
+    return send_file(path, as_attachment=True)
+
+@app.route("/edit-student/<int:student_id>", methods=["POST"])
+def edit_student(student_id):
+    name = request.form["name"]
+    email = request.form["email"]
+    college = request.form["college"]
+    frontend = request.form.get("frontend", 0)
+    backend = request.form.get("backend", 0)
+    comm = request.form.get("comm", 0)
+    lead = request.form.get("lead", 0)
+
+    cursor.execute("""
+        UPDATE HACKATHON_STUDENTS
+        SET STUDENT_NAME=:name, EMAIL_ID=:email, COLLEGE_NAME=:college,
+            FRONTEND_SKILL=:frontend, BACKEND_SKILL=:backend,
+            COMMUNICATION_SKILL=:comm, LEADERSHIP_SKILL=:lead
+        WHERE STUDENT_ID=:id
+    """, name=name, email=email, college=college,
+         frontend=frontend, backend=backend, comm=comm, lead=lead, id=student_id)
+    connection.commit()
+    flash("Student updated successfully")
+    return redirect("/admin/students")
+
+@app.route("/delete-student/<int:student_id>", methods=["POST"])
+def delete_student(student_id):
+    cursor.execute("DELETE FROM HACKATHON_STUDENTS WHERE STUDENT_ID=:id", id=student_id)
+    connection.commit()
+    flash("Student deleted successfully")
+    return redirect("/admin/students")
+
+@app.route("/rate")
+def rate_page():
+    hackathon = request.args.get("hackathon")
+    return render_template("rate.html", hackathon=hackathon)
+
+# root redirect
+def index():
+    if 'student_id' in session:
+        return redirect('/dashboard')
+    return redirect('/login')
+
+@app.route('/')
+def home():
+    return index()
+
+if __name__ == '__main__':
+    app.run(debug=True)
+

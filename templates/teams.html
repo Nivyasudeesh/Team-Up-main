@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Teams - {{ hackathon }}</title>
+
+    <style>
+        body {
+            font-family: Arial;
+            background:#f4f6f8;
+            margin:20px;
+        }
+
+        h2 {
+            text-align:center;
+        }
+
+        .team-card {
+            background:white;
+            padding:15px;
+            margin:20px auto;
+            border-radius:8px;
+            width:80%;
+            box-shadow:0 0 10px rgba(0,0,0,0.1);
+        }
+
+        table {
+            width:100%;
+            border-collapse:collapse;
+        }
+
+        th, td {
+            padding:8px;
+            border-bottom:1px solid #ddd;
+            text-align:left;
+        }
+
+        th {
+            background:#3b82f6;
+            color:white;
+        }
+
+        .search-box{
+            text-align:center;
+            margin:20px;
+        }
+
+        input{
+            padding:8px;
+            width:250px;
+        }
+
+        .btn{
+            padding:8px 12px;
+            background:#3b82f6;
+            color:white;
+            border:none;
+            border-radius:5px;
+            cursor:pointer;
+        }
+
+        .clear-link{
+            margin-left:10px;
+            text-decoration:none;
+            color:#333;
+            font-weight:bold;
+        }
+
+        /* ✅ Highlight searched student */
+        .highlight-row {
+            background-color: #fff3cd;
+            font-weight: bold;
+        }
+
+    </style>
+</head>
+
+<body>
+
+<h2>Teams - {{ hackathon }}</h2>
+
+<!-- ✅ SEARCH -->
+<div class="search-box">
+
+    <form method="GET">
+        <input type="text"
+               name="search"
+               placeholder="Search name or email"
+               value="{{ request.args.get('search','') }}">
+
+        <button type="submit" class="btn">Search</button>
+
+        {% if request.args.get('search') %}
+            <a href="/admin/view-teams/{{ hackathon }}" class="clear-link">
+                Clear
+            </a>
+        {% endif %}
+    </form>
+
+</div>
+
+<!-- ✅ TEAM DISPLAY -->
+{% for team_id, members in teams.items() %}
+
+<div class="team-card">
+
+    <h3>TM {{ team_id }}</h3>
+
+    <table>
+        <tr>
+            <th>Student Name</th>
+            <th>Email</th>
+            <th>Role</th>
+            <th>Institution</th>
+        </tr>
+
+        {% for m in members %}
+        <!-- ✅ highlight searched student -->
+        <tr class="{% if m.highlight %}highlight-row{% endif %}">
+            <td>{{ m.name }}</td>
+            <td>{{ m.email }}</td>
+            <td>{{ m.role }}</td>
+            <td>{{ m.college }}</td>
+        </tr>
+        {% endfor %}
+
+    </table>
+
+</div>
+
+{% endfor %}
+
+</body>
+</html>

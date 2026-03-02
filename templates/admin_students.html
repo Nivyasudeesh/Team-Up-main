@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Student Management</title>
+    <style>
+        body {
+            font-family: Arial;
+            background: #f4f6f8;
+            margin: 20px;
+        }
+        .container {
+            width: 95%;
+            margin: auto;
+        }
+        .top-bar {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 15px;
+            flex-wrap: wrap;
+        }
+        input, select {
+            padding: 6px;
+            margin-right: 10px;
+        }
+        .btn {
+            background: #3b82f6;
+            color: white;
+            padding: 7px 12px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: white;
+        }
+        th, td {
+            padding: 10px;
+            border-bottom: 1px solid #ddd;
+        }
+        th {
+            background: #3b82f6;
+            color: white;
+        }
+        .status-active {
+            color: green;
+            font-weight: bold;
+        }
+
+        /* Pagination */
+        .pagination {
+            margin-top: 20px;
+            text-align: right;
+        }
+        .pagination a {
+            padding: 7px 12px;
+            margin: 2px;
+            background: #e5e7eb;
+            text-decoration: none;
+            color: black;
+            border-radius: 5px;
+        }
+        .pagination a:hover {
+            background: #3b82f6;
+            color: white;
+        }
+        .pagination a.active {
+            background: #3b82f6;
+            color: white;
+            font-weight: bold;
+        }
+
+        /* Modal */
+        .modal {
+            display: none;
+            position: fixed;
+            z-index: 999;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            overflow: auto;
+            background-color: rgba(0,0,0,0.5);
+        }
+        .modal-content {
+            background-color: #fefefe;
+            margin: 10% auto;
+            padding: 20px;
+            border-radius: 10px;
+            width: 400px;
+            position: relative;
+        }
+        .close {
+            color: #aaa;
+            float: right;
+            font-size: 28px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        .close:hover { color: black; }
+        .action-icon { cursor: pointer; margin: 0 5px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h2>Student Management Dashboard</h2>
+
+    <!-- FILTER BAR -->
+    <form method="GET" class="top-bar">
+        <input type="text" name="search" placeholder="Search Name or Email" value="{{ search }}">
+        <select name="institution">
+            <option value="">All Institutions</option>
+            {% for inst in institutions %}
+            <option value="{{ inst }}" {% if institution == inst %}selected{% endif %}>{{ inst }}</option>
+            {% endfor %}
+        </select>
+        <select name="hackathon">
+            <option value="">All Hackathons</option>
+            {% for h in hackathons %}
+            <option value="{{ h }}" {% if hackathon == h %}selected{% endif %}>{{ h }}</option>
+            {% endfor %}
+        </select>
+        <button class="btn">Filter</button>
+        <a href="/export-csv"><button type="button" class="btn">Export CSV</button></a>
+    </form>
+
+    <!-- STUDENT TABLE -->
+    <table>
+        <tr>
+            <th>Student</th>
+            <th>Institution</th>
+            <th>Skills</th>
+            <th>Hackathon</th>
+            <th>Status</th>
+            <th>Actions</th>
+        </tr>
+        {% for s in students %}
+        <tr>
+            <td><b>{{ s[1] }}</b><br><small>{{ s[2] }}</small></td>
+            <td>{{ s[3] }}</td>
+            <td>Frontend: {{ s[5] }}/10 | Backend: {{ s[6] }}/10 | Comm: {{ s[7] }}/10 | Lead: {{ s[8] }}/10</td>
+            <td>{{ s[4] if s[4] else "None" }}</td>
+            <td class="status-active">Active</td>
+            <td>
+                <span class="action-icon edit"
+                      data-id="{{ s[0] }}"
+                      data-name="{{ s[1] }}"
+                      data-email="{{ s[2] }}"
+                      data-college="{{ s[3] }}"
+                      data-frontend="{{ s[5] }}"
+                      data-backend="{{ s[6] }}"
+                      data-comm="{{ s[7] }}"
+                      data-lead="{{ s[8] }}"
+                      data-hackathon="{{ s[4] }}">✏️</span>
+                <span class="action-icon view"
+                      data-name="{{ s[1] }}"
+                      data-email="{{ s[2] }}"
+                      data-college="{{ s[3] }}"
+                      data-frontend="{{ s[5] }}"
+                      data-backend="{{ s[6] }}"
+                      data-comm="{{ s[7] }}"
+                      data-lead="{{ s[8] }}"
+                      data-hackathon="{{ s[4] }}">👁️</span>
+                <span class="action-icon delete" data-id="{{ s[0] }}">🗑️</span>
+            </td>
+        </tr>
+        {% endfor %}
+    </table>
+
+    <!-- PAGINATION -->
+    <div class="pagination">
+        {% if page > 1 %}
+            <a href="?page={{ page-1 }}&search={{ search }}&institution={{ institution }}&hackathon={{ hackathon }}">« Prev</a>
+        {% endif %}
+        {% for p in range(page-2, page+3) %}
+            {% if p > 0 and p <= total_pages %}
+                <a href="?page={{ p }}&search={{ search }}&institution={{ institution }}&hackathon={{ hackathon }}"
+                   class="{% if p == page %}active{% endif %}">{{ p }}</a>
+            {% endif %}
+        {% endfor %}
+        {% if page < total_pages %}
+            <a href="?page={{ page+1 }}&search={{ search }}&institution={{ institution }}&hackathon={{ hackathon }}">Next »</a>
+        {% endif %}
+    </div>
+
+</div>
+
+<!-- MODAL -->
+<div id="modal" class="modal">
+    <div class="modal-content">
+        <span class="close">&times;</span>
+        <div id="modal-body"></div>
+    </div>
+</div>
+
+<script>
+const modal = document.getElementById("modal");
+const modalBody = document.getElementById("modal-body");
+const closeBtn = document.querySelector(".modal .close");
+closeBtn.onclick = () => { modal.style.display = "none"; }
+window.onclick = (e) => { if (e.target == modal) modal.style.display = "none"; }
+
+// Edit
+document.querySelectorAll(".action-icon.edit").forEach(btn => {
+    btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        modalBody.innerHTML = `
+            <h3>Edit Student</h3>
+            <form method="POST" action="/edit-student/${id}">
+                <label>Name:</label><input type="text" name="name" value="${btn.dataset.name}" required><br><br>
+                <label>Email:</label><input type="email" name="email" value="${btn.dataset.email}" required><br><br>
+                <label>College:</label><input type="text" name="college" value="${btn.dataset.college}" required><br><br>
+                <label>Frontend:</label><input type="number" name="frontend" value="${btn.dataset.frontend}" min="0" max="10"><br>
+                <label>Backend:</label><input type="number" name="backend" value="${btn.dataset.backend}" min="0" max="10"><br>
+                <label>Communication:</label><input type="number" name="comm" value="${btn.dataset.comm}" min="0" max="10"><br>
+                <label>Leadership:</label><input type="number" name="lead" value="${btn.dataset.lead}" min="0" max="10"><br><br>
+                <button type="submit" class="btn">Save</button>
+            </form>`;
+        modal.style.display = "block";
+    });
+});
+
+// Delete
+document.querySelectorAll(".action-icon.delete").forEach(btn => {
+    btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        modalBody.innerHTML = `
+            <h3>Delete Student</h3>
+            <p>Are you sure?</p>
+            <form method="POST" action="/delete-student/${id}">
+                <button type="submit" class="btn" style="background:red;">Yes</button>
+                <button type="button" class="btn" onclick="modal.style.display='none';">No</button>
+            </form>`;
+        modal.style.display = "block";
+    });
+});
+
+// View
+document.querySelectorAll(".action-icon.view").forEach(btn => {
+    btn.addEventListener("click", () => {
+        modalBody.innerHTML = `
+            <h3>Student Details</h3>
+            <p><b>Name:</b> ${btn.dataset.name}</p>
+            <p><b>Email:</b> ${btn.dataset.email}</p>
+            <p><b>College:</b> ${btn.dataset.college}</p>
+            <p><b>Hackathon:</b> ${btn.dataset.hackathon}</p>
+            <p><b>Frontend:</b> ${btn.dataset.frontend}</p>
+            <p><b>Backend:</b> ${btn.dataset.backend}</p>
+            <p><b>Communication:</b> ${btn.dataset.comm}</p>
+            <p><b>Leadership:</b> ${btn.dataset.lead}</p>`;
+        modal.style.display = "block";
+    });
+});
+</script>
+</body>
+</html>
